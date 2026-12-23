@@ -31,6 +31,7 @@ TAP_SETTLE = 400
 KEY_SETTLE = 400
 SWIPE_SETTLE = 400
 DWELL_OTHER = 7.0
+SEARCH_DWELL = None   # 搜一搜停留秒数（None=按行内要求/页面提示自动；--search-dwell=SEC 强制）
 
 # ---- 风险/节奏档位（2026-12-22 v5，--risk=fast|normal|slow 覆盖）----
 RISK = "normal"
@@ -107,11 +108,12 @@ def human_swipe(c, x1, y1, x2, y2, intent="滚动", settle=SWIPE_SETTLE):
         mx, my = (x1 + x2) / 2.0, (y1 + y2) / 2.0
         dx, dy = x2 - x1, y2 - y1
         n = math.hypot(-dy, dx) or 1.0
-        off = rnd(-45, 45)                       # 控制点垂直偏移，形成轻微弧线
+        off = rnd(-55, 55)                       # 控制点垂直偏移，形成轻微弧线
         cx, cy = mx + (-dy) / n * off, my + dx / n * off
         p0, p1, p2 = (x1, y1), (cx, cy), (x2, y2)
+        # Pinky 每个 via 点约 +0.6~1.2s 传输开销：5 点=7~9s/次，2 点≈3.4s，弧线特征保留
         via = [{"x": int(a), "y": int(b)} for a, b in
-               (_bez(p0, p1, p2, t) for t in (0.2, 0.35, 0.5, 0.65, 0.8))]
+               (_bez(p0, p1, p2, t) for t in (0.34, 0.67))]
         try:
             c.call("phone_drag", {"from": {"x": x1, "y": y1}, "to": {"x": x2, "y": y2},
                                   "via": via, "duration_ms": dur, "intent": intent, "settle_ms": settle})
@@ -472,12 +474,23 @@ def open_panel(c, t=None):
     """Bring the 淘金币 sheet to a state with readable rows. Returns latest observe text."""
     if t is None:
         t = observe(c)
+    other_streak = 0
     for _ in range(16):
         if not in_taobao(t):
-            log("   open_panel: %s -> launch taobao" % ("blank" if blank(t) or not screen_line(t) else "other app"))
+            other_streak += 1
+            log("   open_panel: %s -> launch taobao (streak %d)" % (
+                "blank" if blank(t) or not screen_line(t) else "other app", other_streak))
+            # 连续拉不起淘宝（如停在 天猫/闲鱼 的深层 Activity）：先回桌面再启动，避免空转
+            if other_streak >= 2:
+                try:
+                    c.call("phone_key", {"key": "home", "intent": "回到桌面后重开淘宝", "settle_ms": 400})
+                    time.sleep(0.5)
+                except Exception as e:
+                    log("   open_panel: home key failed:", str(e)[:80])
             c.call("phone_launch", {"app": "com.taobao.taobao"})
             t = poll_until(c, lambda x: in_taobao(x) and parse(x), 7.0)
             continue
+        other_streak = 0
         if not parse(t) and not ocr_lines(t):
             # 淘宝进程在但页面空白（加载中/异常）：等一会，仍空则重拉
             log("   open_panel: taobao page empty -> wait")
@@ -491,7 +504,11 @@ def open_panel(c, t=None):
                 log("   open_panel: expand")
                 tap_expand(c, t)
                 t = poll_until(c, lambda x: sheet_open(x) and not collapsed(x), 3.0)
-                # 展开后首屏 OCR 常读不全：直接上滑一屏再读
+                # 展开后若是树已能读出行，就不再多滑一屏（省 ~5s）；读不到再滑
+                time.sleep(0.35)
+                t = observe(c)
+                if sheet_open(t) and read_rows(t):
+                    continue
                 human_swipe(c, 600, 2200, 600, 1000, "滚动任务列表")
                 time.sleep(0.4)
                 t = observe(c)
@@ -722,7 +739,7 @@ def handle_search(c, t, r):
         prod = find_el(t, _is_product)
         if (hot and not prod) or prod or time.time() >= end:
             break
-        time.sleep(0.8)
+        time.sleep(0.5)
         t = observe(c)
     if hot and not prod:
         log("   [search] 点搜索发现热搜词:", hot["label"].strip('"')[:18])
@@ -733,7 +750,7 @@ def handle_search(c, t, r):
         # 轮询结果页，等商品卡出现（最多 7s）
         end = time.time() + 7
         while time.time() < end:
-            time.sleep(0.8)
+            time.sleep(0.5)
             t = observe(c)
             prod = find_el(t, _is_product)
             if prod:
@@ -746,11 +763,18 @@ def handle_search(c, t, r):
         tap_ref(c, prod["ref"], "浏览搜索结果商品")
     else:
         tapxy(c, prod["x"], prod["y"], "浏览搜索结果商品")
-    time.sleep(rnd(26, 30))   # 页面提示「浏览25秒可领」，随机停留
-    for _ in range(4):
-        c.call("phone_key", {"key": "back", "intent": "返回任务面板", "settle_ms": 600})
-        time.sleep(0.7)
+    # 停留：页面提示「浏览25秒可领」。实测 16.6s 零到账 -> 平台计时按 25s，不冒险压缩。
+    if SEARCH_DWELL is not None:
+        dwell = SEARCH_DWELL + rnd(0.3, 0.9)
+    else:
+        dwell = rnd(25.3, 25.9)
+    log("   [search] dwell %.1fs" % dwell)
+    time.sleep(dwell)
+    for i in range(3):
+        back(c, "返回任务面板")
+        time.sleep(0.45)
         t = observe(c)
+        log("   [search] back %d sheet=%s" % (i + 1, sheet_open(t)))
         if sheet_open(t):
             break
     return "search"
@@ -1024,6 +1048,7 @@ def connect(c):
 
 
 def main():
+    global SEARCH_DWELL
     dry = "--dry" in sys.argv
     manual = "--manual" in sys.argv
     games = "--games" in sys.argv
@@ -1051,6 +1076,8 @@ def main():
             risk = a.split("=", 1)[1]
         elif a.startswith("--cooldown="):
             cooldown_override = int(a.split("=", 1)[1])
+        elif a.startswith("--search-dwell="):
+            SEARCH_DWELL = float(a.split("=", 1)[1])
     if risk not in RISK_PACE:
         risk = "normal"
     pace_lo, pace_hi = RISK_PACE[risk]
