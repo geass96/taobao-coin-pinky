@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+work/shots/
+*.png
+*.jpg
+*.log
+*.jsonl
+fast_run_blacklist.json
+fast_run_cooldown.json
