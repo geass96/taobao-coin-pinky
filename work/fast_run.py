@@ -43,7 +43,7 @@ FORBIDDEN_TITLE = ["下单", "购买", "买限时", "充值", "充话费", "支�
                    "付款", "领券购买", "立即购买", "立即抢购", "抢购", "去结算", "结算", "免单购买"]
 FORBIDDEN_SUB = ["下单得", "购买得", "充值", "买限时", "支付订单", "去支付", "确认支付", "付款", "去结算"]
 CAUTIOUS = ["合成订单"]
-# 游戏类：默认跳过；--games 或 --manual 放开（半自动、不稳）
+# 游戏类：默认跳过；--games 或 --manual 放开（半自动、不稳，见知识卡）
 GAMES = ["游戏", "玩一玩", "玩趣味游戏"]
 # 人工类：语音/AI试穿/趣味课堂无法全自动，--manual 仅调试放开
 MANUAL = ["语音搜索", "AI试穿", "AI 试穿", "试穿", "趣味课堂"]
@@ -301,7 +301,10 @@ def tree_labels(t):
 
 
 def base_title(title):
-    return norm(re.sub(r'[（(].*?[）)]', '', title))
+    # 去掉括号进度，并归一化竖线变体（| ｜ 丨），避免同一任务因分隔符不同被重复计入
+    s = re.sub(r'[（(].*?[）)]', '', title)
+    s = re.sub(r'[|｜丨]', '|', s)
+    return norm(s)
 
 
 def _need_from_text(txt):
@@ -325,8 +328,65 @@ def enrich_need(r, labels):
             if n:
                 r["need"] = n
                 return r
-    r["need"] = None
+    if "need" not in r:
+        r["need"] = None
     return r
+
+
+# ---------------- 卡片式布局（「今日速赚」紧凑卡，2026-12-23 v8）----------------
+# 傍晚奖励快拿完时，任务面板会塌缩成“今日速赚”紧凑卡片：每张任务是 OCR 图卡，
+# 元素树里没有 button（整张卡是点击区，右侧只有 +NN 奖励徽标）。tree_rows/rows_from_ocr
+# 都要求右侧有“去完成/去逛逛”按钮，故会全部漏掉。此处按 OCR 标题识别已知浏览类卡，
+# 点击坐标用卡片中心(x=500, y=标题y+15)，副标题“浏览X秒”判 feed，逛清单判 list。
+CARD_BROWSE = ("发现精选好物", "好物沉浸看", "看看#", "拍立淘", "逛好店",
+               "神奇海洋", "芭芭农场", "省钱卡", "逛清单", "超级冰雪季", "签到领红包", "看视频逛")
+
+
+def card_rows(t):
+    ls = ocr_lines(t)
+    out = []
+    seen = set()
+    for l in ls:
+        txt = l["text"]
+        if l["x"] > 820 or not (560 < l["y"] < 2150):
+            continue
+        if not any(w in txt for w in CARD_BROWSE):
+            continue
+        if any(w in txt for w in FORBIDDEN_TITLE):
+            continue
+        m = re.search(r'[（(]\s*(\d+)\s*/\s*(\d+)\s*[）)]', txt)
+        cur, tot = (int(m.group(1)), int(m.group(2))) if m else (0, 1)
+        if tot and cur >= tot:
+            continue
+        sub = ""
+        for l2 in ls:
+            if l2 is l or l2["x"] >= 800:
+                continue
+            if 18 <= l2["y"] - l["y"] <= 100:
+                n2 = l2["text"]
+                if re.search(r'[（(]\s*\d+\s*/\s*\d+\s*[）)]', n2) or any(w in n2 for w in CARD_BROWSE):
+                    continue
+                sub = n2
+                break
+        need = _need_from_text(sub + " " + txt)
+        reward, best = None, 999
+        for l3 in ls:
+            if l3["x"] < 950 or abs(l3["y"] - l["y"]) > 120:
+                continue
+            mm = re.match(r'\+\s*(\d+)', l3["text"].strip())
+            if mm and abs(l3["y"] - l["y"]) < best:
+                best = abs(l3["y"] - l["y"])
+                reward = int(mm.group(1))
+        if not (m or need or reward is not None):
+            continue
+        b = base_title(txt)
+        if b in seen:
+            continue
+        seen.add(b)
+        out.append(dict(title=txt, sub=sub, act="去逛逛", x=500, y=l["y"] + 15, ref=None,
+                        card_ref=None, cur=cur, tot=tot, need=need, reward=reward, src="card"))
+    out.sort(key=lambda r: r["y"])
+    return out
 
 
 def read_rows(t):
@@ -342,7 +402,128 @@ def read_rows(t):
             if b and b not in seen:
                 rows.append(r)
                 seen.add(b)
-    return [enrich_need(r, labels) for r in rows]
+    # 合并卡片式布局（「今日速赚」紧凑卡：任务卡是 OCR 图卡、树里无 button）
+    crows = card_rows(t)
+    if crows:
+        seen = set(base_title(r["title"]) for r in rows)
+        for r in crows:
+            b = base_title(r["title"])
+            if b and b not in seen:
+                rows.append(r)
+                seen.add(b)
+    rows = [enrich_need(r, labels) for r in rows]
+    rows.sort(key=lambda r: r["y"])
+    return rows
+
+
+# ---------------- 深扫枚举（v7，2026-12-23）----------------
+# 目的：批次开始时把任务面板“折叠线以下”的任务也枚举出来。v6 展开后只要当屏能读出行就不再下滑，
+# 于是当可见的“7 段轮换浏览池”持续供给候选时，循环永远不会下滑，会漏掉下方的跨 App / 拍立淘等高收益任务。
+# 深扫只在“首屏已像长列表”时执行（或 --deep-scan 强制），避免短面板白付一次滑动+弹层收起重开的冤枉时间。
+
+def scan_inventory(c, t, max_screens=3):
+    """向下逐屏枚举任务面板所有行，按 base_title 去重。返回 (回到顶部的 observe, inv: dict key->row)。"""
+    inv = {}
+
+    def merge(rs):
+        new = 0
+        for r in rs:
+            k = key_of(r)
+            if k not in inv:
+                inv[k] = r
+                new += 1
+            elif (r["act"] not in DONE_WORDS and not r["act"].startswith("已")) and \
+                    (inv[k]["act"] in DONE_WORDS or inv[k]["act"].startswith("已")):
+                inv[k] = r   # 优先保留“可操作”的快照
+        return new
+
+    merge(read_rows(t))
+    screens = 0
+    for _ in range(max_screens):
+        human_swipe(c, 600, 2200, 600, 1050, "深扫任务列表")
+        time.sleep(0.4)
+        t = observe(c)
+        if not sheet_open(t):
+            log("   scan: sheet collapsed -> reopen & stop")
+            t = open_panel(c, t)
+            break
+        rs = read_rows(t)
+        screens += 1
+        if not rs or merge(rs) == 0:
+            break   # 本屏无新任务 -> 到底
+    # 回到顶部（复用既有“回到任务列表顶部”的 3 次下滑）
+    for _ in range(3):
+        human_swipe(c, 600, 1200, 600, 2150, "回到任务列表顶部")
+        time.sleep(0.22)
+    t = observe(c)
+    if not sheet_open(t):
+        t = open_panel(c)
+    log("   scan: %d screen(s), %d unique task(s)" % (screens, len(inv)))
+    return t, inv
+
+
+def _row_actionable(r, blacklist, attempts, only, manual, games, allow_cautious):
+    if r["act"] in DONE_WORDS or r["act"].startswith("已"):
+        return False
+    if r["tot"] and r["cur"] >= r["tot"]:
+        return False
+    if is_forbidden(r):
+        return False
+    if is_skip_manual(r, manual, games):
+        return False
+    if not allow_cautious and any(w in r["title"] for w in CAUTIOUS):
+        return False
+    k = key_of(r)
+    if k in blacklist:
+        return False
+    cap = max(3, r["tot"] + 1) if r["tot"] > 1 else 3
+    if attempts.get(k, [0, 0])[0] >= cap:
+        return False
+    if only and only not in r["title"]:
+        return False
+    return True
+
+
+def pick_offview_nudge(inv, view_rows, blacklist, attempts, only, manual, games, allow_cautious):
+    """从深扫清单里找“金币/秒明显更高、但当前不在视野内”的可操作任务 key（>25% 才值得多滑）。"""
+    view_keys = set(key_of(r) for r in view_rows)
+    view_scores = [reward_of(r) / estimate_secs(r) for r in view_rows
+                   if _row_actionable(r, blacklist, attempts, only, manual, games, allow_cautious)]
+    best_view = max(view_scores) if view_scores else 0.0
+    off = [r for r in inv.values()
+           if _row_actionable(r, blacklist, attempts, only, manual, games, allow_cautious)
+           and key_of(r) not in view_keys]
+    if not off:
+        return None
+    off.sort(key=lambda r: -(reward_of(r) / estimate_secs(r)))
+    top = off[0]
+    top_score = reward_of(top) / estimate_secs(top)
+    if best_view == 0.0 or top_score > best_view * 1.25:
+        return key_of(top)
+    return None
+
+
+def bring_into_view(c, t, key, max_screens=4):
+    """在当前面板向下滚动查找指定 key 的任务行；找到返回 (t, fresh_row)，否则 (t, None)。"""
+    def find(rows):
+        return next((r for r in rows if key_of(r) == key
+                     and r["act"] not in DONE_WORDS and not r["act"].startswith("已")), None)
+
+    hit = find(read_rows(t))
+    if hit:
+        return t, hit
+    for _ in range(max_screens):
+        human_swipe(c, 600, 2200, 600, 1050, "查找目标任务")
+        time.sleep(0.4)
+        t = observe(c)
+        if not sheet_open(t):
+            t = open_panel(c, t)
+            if not sheet_open(t):
+                return t, None
+        hit = find(read_rows(t))
+        if hit:
+            return t, hit
+    return t, None
 
 
 # ---------------- safety filters ----------------
@@ -380,6 +561,10 @@ def estimate_secs(r):
     title = r["title"]
     if "逛清单" in title:
         return 30
+    if "搜一搜" in title:
+        # 搜一搜真实耗时 = 25s 浏览硬计时 + ~13s 导航(点热词→点商品→3×back) ≈ 38s。
+        # 之前按 need+6≈21s 估，被严重低估 → 排序错误地偏爱搜一搜，挤掉了更快的 feed 任务。
+        return int(SEARCH_DWELL + 13) if SEARCH_DWELL else 40
     if any(w in title for w in ALIPAY_WORDS):
         return 12
     if r.get("need"):
@@ -917,6 +1102,18 @@ def still_same_sheet(t, r):
     return False
 
 
+def refresh_row(c, r):
+    """重新观察面板并取同 key/act 行的最新坐标与 ref（任务列表可能重排或坐标漂移）。找不到返回 None。"""
+    t = poll_observe(c, 0.2)
+    if not sheet_open(t):
+        return None
+    for x in read_rows(t):
+        if key_of(x) == key_of(r) and x["act"] == r["act"]:
+            fresh = {"x": x["x"], "y": x["y"], "card_ref": x.get("card_ref"), "ref": x.get("ref")}
+            return dict(r, **fresh)
+    return None
+
+
 def read_balance(c, t):
     b = balance(t)
     if b is not None:
@@ -941,9 +1138,22 @@ def do_task(c, r, b0):
         time.sleep(0.15)
         t = observe(c)
     if still_same_sheet(t, r):
-        log("   tap had no effect; retry once")
-        tapxy(c, r["x"], r["y"] + 4, "做任务：" + r["title"])
-        time.sleep(0.35)
+        log("   tap had no effect; refresh & retry")
+        rr = refresh_row(c, r)
+        if rr is not None:
+            r = rr
+        # 顶部遮挡带（y<560，靠近面板头部/浮层）：短下拖把该行移入可点区域后再刷一次
+        if r["y"] < 560:
+            human_swipe(c, 600, 720, 600, 900, "下拉避开顶部遮挡")
+            time.sleep(0.3)
+            rr = refresh_row(c, r)
+            if rr is not None:
+                r = rr
+        if r.get("ref"):
+            tap_ref(c, r["ref"], "重试：" + r["title"])
+        else:
+            tapxy(c, r["x"], r["y"], "重试：" + r["title"])
+        time.sleep(0.4)
         t = observe(c)
         if still_same_sheet(t, r):
             log("   still on sheet -> give up this attempt")
@@ -1054,6 +1264,8 @@ def main():
     games = "--games" in sys.argv
     allow_cautious = "--allow-cautious" in sys.argv
     reset_bl = "--reset-blacklist" in sys.argv
+    deep_scan_req = "--deep-scan" in sys.argv      # 强制深扫（验证/长列表）
+    no_deep_scan = "--no-deep-scan" in sys.argv    # 关闭深扫
     risk = RISK
     cooldown_override = None
     pace = None
@@ -1097,6 +1309,7 @@ def main():
     connect(c)
     t_end = time.time() + minutes * 60
     attempts = {}   # key -> [total, zero_streak]
+    nudged = set()   # 已经因深扫优先级滚过去找过的任务 key（避免反复滚）
     blacklist = set() if reset_bl else load_blacklist()
     if blacklist:
         log("loaded persistent blacklist (%d): %s" % (len(blacklist), ", ".join(sorted(blacklist))))
@@ -1106,6 +1319,27 @@ def main():
     t0 = time.time()
     t = open_panel(c)
     log("panel open=%s collapsed=%s bal=%s rows=%d" % (sheet_open(t), collapsed(t), balance(t), len(read_rows(t))))
+    # 深扫枚举：长列表(首屏≥6行)或 --deep-scan 时执行，枚举折叠线以下的任务并打印完整清单
+    inv = {}
+    if not no_deep_scan and (deep_scan_req or len(read_rows(t)) >= 6):
+        t, inv = scan_inventory(c, t)
+        if inv:
+            order = sorted(inv.values(), key=lambda r: -(reward_of(r) / estimate_secs(r)))
+            log("DEEP-SCAN inventory (%d unique):" % len(inv))
+            for r in order:
+                if r["act"] in DONE_WORDS or r["act"].startswith("已") or (r["tot"] and r["cur"] >= r["tot"]):
+                    tag = "DONE"
+                elif is_forbidden(r):
+                    tag = "FORBID"
+                elif is_skip_manual(r, manual, games):
+                    tag = "MANUAL"
+                elif any(w in r["title"] for w in CAUTIOUS) and not allow_cautious:
+                    tag = "CAUTIOUS"
+                else:
+                    tag = "TODO"
+                log("  [scan] %-6s %-30s | %-5s rw %d est %ds score %.2f | cur %d/%d" % (
+                    tag, r["title"], r["act"], reward_of(r), estimate_secs(r),
+                    reward_of(r) / estimate_secs(r), r["cur"], r["tot"]))
     n = 0
     while n < maxn and time.time() < t_end:
         if not sheet_open(t):
@@ -1114,6 +1348,18 @@ def main():
                 log("!! cannot open panel:", screen_line(t)[:90])
                 break
         rows = read_rows(t)
+        # 深扫优先级：清单里有“明显更划算但当前视野外”的任务时，先滚过去把它带到视野内，
+        # 再走正常挑选（避免被当屏不断刷新、耗时更长的“7 段轮换浏览池”长期霸占批次）。
+        if inv and not dry:
+            nk = pick_offview_nudge(inv, rows, blacklist, attempts, only, manual, games, allow_cautious)
+            if nk and nk not in nudged:
+                nudged.add(nk)
+                t, r2 = bring_into_view(c, t, nk)
+                if r2 is not None:
+                    log("   deep-scan nudge -> %s (off-view, higher rate)" % nk)
+                    rows = read_rows(t)
+                else:
+                    log("   deep-scan nudge -> %s not found (rotated?), skip" % nk)
         if dry:
             for r in rows:
                 tag = "DONE" if (r["act"] in DONE_WORDS or r["act"].startswith("已") or (r["tot"] and r["cur"] >= r["tot"])) else \

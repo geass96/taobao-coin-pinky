@@ -38,7 +38,8 @@ def show(t):
         print(f"  y={r['ty']:4d} {r['title']:<30} | {r['sub']:<22} | {b['text'] if b else '-':<5} @{b['x'] if b else 0},{b['y'] if b else 0}")
 
 def balance(t):
-    m = (re.search(r'text "(\d{4,7})"\s*@(?:4\d\d|5\d\d),(?:1[5-9]\d|2[0-4]\d)', t)
+    m = (re.search(r'ocr "[^"]*宝币[^0-9]{0,8}(\d{4,7})[^"]*" @\d+,(?:1\d\d|2[0-4]\d)', t)
+         or re.search(r'text "(\d{4,7})"\s*@(?:4\d\d|5\d\d),(?:1[5-9]\d|2[0-4]\d)', t)
          or re.search(r'button "(\d+), 抵', t)
          or re.search(r'button "[^"]*,\s*(\d{4,6})"\s*@\d+,2[0-3]\d', t)
          or re.search(r'ocr "[^"]*?\b(\d{4,6})\b[^"]*?@4\d\d,2[01]\d', t)
