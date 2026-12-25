@@ -1603,9 +1603,10 @@ def main():
     t0 = time.time()
     t = open_panel(c)
     log("panel open=%s collapsed=%s bal=%s rows=%d" % (sheet_open(t), collapsed(t), read_balance(c, t), len(read_rows(t))))
-    # 深扫枚举：长列表(首屏≥6行)或 --deep-scan 时执行，枚举折叠线以下的任务并打印完整清单
+    # 深扫枚举：长列表(首屏≥6行)、--deep-scan 或 --dry 时执行，枚举折叠线以下的任务并打印完整清单
+    # （adb 主屏模式一屏只能 OCR 到 ~3 行，只看 rows 会把“还有任务在下面”误判成列表清空）
     inv = {}
-    if not no_deep_scan and (deep_scan_req or len(read_rows(t)) >= 6):
+    if not no_deep_scan and (deep_scan_req or dry or len(read_rows(t)) >= 6):
         t, inv = scan_inventory(c, t)
         if inv:
             order = sorted(inv.values(), key=lambda r: -(reward_of(r) / estimate_secs(r)))
