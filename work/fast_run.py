@@ -47,6 +47,9 @@ STOP_AFTER_CAPTCHA = 2          # 单批连续命中滑块达此数 -> 停批 + 
 FORBIDDEN_TITLE = ["下单", "购买", "买限时", "充值", "充话费", "支付订单", "去支付", "确认支付",
                    "付款", "领券购买", "立即购买", "立即抢购", "抢购", "去结算", "结算", "免单购买"]
 FORBIDDEN_SUB = ["下单得", "购买得", "充值", "买限时", "支付订单", "去支付", "确认支付", "付款", "去结算"]
+# 主人 2026-12-25 确认的豁免：标题虽带禁词/游戏词，但实际只是“浏览5秒”的推广页/小游戏页
+SAFE_BROWSE = ("充话费0元起",)        # 充话费0元起！= 逛一逛 5 秒推广页，不是充值（仅当副标题/动作无禁词时放行）
+SAFE_GAMES = ("玩一玩修仙小游戏",)    # 进入小游戏页停留约 5s 即完成
 # 2026-12-24 实测：「合成订单」落地是普通小游戏浏览任务（火爆连连消，停留 ~5s 即完成 +40；游戏里的
 # 「立即去合成」弹窗是其自己的推广，不用点也不要点），不是下单类 -> 已从 CAUTIOUS 移除，当普通浏览任务处理。
 CAUTIOUS = []
@@ -558,6 +561,9 @@ def is_forbidden(r):
     title = _mask(r["title"])
     sub = _mask(norm(r["sub"]))
     act = _mask(r["act"])
+    if any(w in title for w in SAFE_BROWSE) and not any(w in sub for w in FORBIDDEN_SUB) \
+            and not any(w in act for w in FORBIDDEN_TITLE):
+        return False
     if any(w in title for w in FORBIDDEN_TITLE):
         return True
     if any(w in act for w in FORBIDDEN_TITLE):
@@ -912,7 +918,16 @@ def is_game_landing(t, r=None):
     ocr = allocr(t)
     if any(w in ocr for w in GAME_LANDING):
         return True
-    return bool(r and "合成订单" in r.get("title", "") and "小游戏" in ocr)
+    if bool(r and "合成订单" in r.get("title", "") and "小游戏" in ocr):
+        return True
+    if r and any(w in r.get("title", "") for w in SAFE_GAMES) and not (is_done_page(t) or is_captcha(t)):
+        # 修仙小游戏：必须有游戏页特征才算（避免回淘宝主页后被误判成游戏页）；停在中间页时走常规分支
+        if any(k in ocr for k in ("小游戏", "游戏资源", "正在加载", "修仙", "伏魔", "开始游戏", "点击开始", "闯关", "关卡")):
+            btn = find_el(t, lambda e: e["role"] == "button" and e["label"].strip('"') in BTN_OK and e["y"] > 300)
+            if not btn:
+                log("   [game] 修仙小游戏落地页 OCR: %s" % [l["text"][:16] for l in ocr_lines(t)][:5])
+                return True
+    return False
 
 
 def pull_taobao_home(c, r=None):
@@ -1226,7 +1241,7 @@ def is_skip_manual(r, manual, games):
     t = r["title"]
     if any(w in t for w in MANUAL) and not manual:
         return True
-    if any(w in t for w in GAMES) and not (manual or games):
+    if any(w in t for w in GAMES) and not (manual or games) and not any(w in t for w in SAFE_GAMES):
         return True
     return False
 
@@ -1277,8 +1292,15 @@ def wait_landing(c, t, r, ext=False):
         if is_game_landing(t, r):
             # 小游戏落地页（合成订单→火爆连连消）：只需停留浏览约 5s 即完成；不点游戏里的任何弹窗/按钮，
             # BACK 关不掉，用 am start 拉回淘宝主页。
-            log("   [game] 小游戏落地页 -> 停留 %.0fs 浏览（不点任何弹窗/按钮），随后 am start 回淘宝主页" % GAME_DWELL)
-            sleep_until(time.time() + GAME_DWELL)
+            log("   [game] 小游戏落地页 -> 停留浏览（不点任何弹窗/按钮），随后 am start 回淘宝主页")
+            dwell = max(GAME_DWELL, float(r.get("need") or 0))
+            # 落地页还在加载时先等加载完（最多 12s），再开始计停留秒数
+            dl = time.time() + 12
+            while time.time() < dl and any(k in allocr(t) for k in ("正在加载", "加载中", "游戏资源")):
+                time.sleep(0.5)
+                t = observe(c)
+            log("   [game] 停留 %.0fs" % dwell)
+            sleep_until(time.time() + dwell)
             t = pull_taobao_home(c, r)
             return t, "game"
         if is_done_page(t):
