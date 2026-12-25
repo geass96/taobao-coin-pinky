@@ -7,3 +7,4 @@ work/shots/
 *.jsonl
 fast_run_blacklist.json
 fast_run_cooldown.json
+captcha_hold.json

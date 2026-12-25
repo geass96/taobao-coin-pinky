@@ -20,18 +20,23 @@ Usage:
   python fast_run.py [--max=N] [--minutes=N] [--risk=fast|normal|slow] [--games] [--manual]
                      [--allow-cautious] [--only=substr] [--log=file.jsonl] [--cooldown=SEC]
 """
-import json, math, os, random, re, sys, time
+import json, math, os, random, re, subprocess, sys, time
 from pinky_coin import Coin, parse
 from ocr_rows import ocr_lines, balance
 from runner import screen_line, APPS
 
-DEVICE = os.environ.get("PINKY_DEVICE", "")   # 手机设备 id（Pinky.exe devices 里的 ID）；留空由 Pinky 选唯一在线设备
+DEVICE = os.environ.get("PINKY_DEVICE", "")   # 手机设备 id；留空由 Pinky 选唯一在线设备（adb 方案自动探测）
+ADB = os.environ.get("ADB_EXE", os.environ.get("PINKY_ADB", r"D:\Pinky\adb.exe"))   # 仅用于 am start 拉回淘宝主页（BACK 关不掉的页面）
+TAOBAO_HOME = "com.taobao.taobao/com.taobao.tao.welcome.Welcome"
 TASK = "完成淘金币每日任务（不下单）"
 TAP_SETTLE = 400
 KEY_SETTLE = 400
 SWIPE_SETTLE = 400
 DWELL_OTHER = 7.0
 SEARCH_DWELL = None   # 搜一搜停留秒数（None=按行内要求/页面提示自动；--search-dwell=SEC 强制）
+GAME_DWELL = 5.0      # 小游戏落地页（合成订单→火爆连连消）只需停留浏览约 5s
+GAME_LANDING = ("火爆连连消", "立即去合成", "合成4级红包")   # 小游戏落地页特征词（不点任何弹窗按钮）
+EXT_MAX = 1           # 列表/网格落地连续 2 次 0 增量时，允许“更长停留/滑动”扩展重试的次数（之后才拉黑）
 
 # ---- 风险/节奏档位（2026-12-22 v5，--risk=fast|normal|slow 覆盖）----
 RISK = "normal"
@@ -42,11 +47,15 @@ STOP_AFTER_CAPTCHA = 2          # 单批连续命中滑块达此数 -> 停批 + 
 FORBIDDEN_TITLE = ["下单", "购买", "买限时", "充值", "充话费", "支付订单", "去支付", "确认支付",
                    "付款", "领券购买", "立即购买", "立即抢购", "抢购", "去结算", "结算", "免单购买"]
 FORBIDDEN_SUB = ["下单得", "购买得", "充值", "买限时", "支付订单", "去支付", "确认支付", "付款", "去结算"]
-CAUTIOUS = ["合成订单"]
+# 2026-12-24 实测：「合成订单」落地是普通小游戏浏览任务（火爆连连消，停留 ~5s 即完成 +40；游戏里的
+# 「立即去合成」弹窗是其自己的推广，不用点也不要点），不是下单类 -> 已从 CAUTIOUS 移除，当普通浏览任务处理。
+CAUTIOUS = []
 # 游戏类：默认跳过；--games 或 --manual 放开（半自动、不稳，见知识卡）
 GAMES = ["游戏", "玩一玩", "玩趣味游戏"]
-# 人工类：语音/AI试穿/趣味课堂无法全自动，--manual 仅调试放开
-MANUAL = ["语音搜索", "AI试穿", "AI 试穿", "试穿", "趣味课堂"]
+# 人工类：AI试穿/趣味课堂无法全自动，--manual 仅调试放开
+# 2026-12-24：语音搜索已改自动流程（handle_voice：点第一个示例词→结果页停 ~10s→BACK，不需要真说话）；
+# 若页面改版导致示例词定位失败会返回 voice-noop（不拉黑），可把 "语音搜索" 加回 MANUAL 退回手动。
+MANUAL = ["AI试穿", "AI 试穿", "试穿", "趣味课堂"]
 DONE_WORDS = ("已完成", "已领取", "已领完")
 ACT_WORDS = ("去完成", "去逛逛", "逛一逛", "立即领", "去领币", "领取奖励", "立即领取", "去领取", "去领", "去看看", "已完成", "已领取", "已领完")
 BTN_OK = ("去完成", "去逛逛", "逛一逛", "立即领", "去领币", "领取奖励", "立即领取", "去领取", "去领", "去看看", "领888")
@@ -111,9 +120,10 @@ def human_swipe(c, x1, y1, x2, y2, intent="滚动", settle=SWIPE_SETTLE):
         off = rnd(-55, 55)                       # 控制点垂直偏移，形成轻微弧线
         cx, cy = mx + (-dy) / n * off, my + dx / n * off
         p0, p1, p2 = (x1, y1), (cx, cy), (x2, y2)
-        # Pinky 每个 via 点约 +0.6~1.2s 传输开销：5 点=7~9s/次，2 点≈3.4s，弧线特征保留
-        via = [{"x": int(a), "y": int(b)} for a, b in
-               (_bez(p0, p1, p2, t) for t in (0.34, 0.67))]
+        # 弧线控制点数量/位置随机（1–3 个 via 点），让每次滑动路径都不同
+        nt = random.choice((1, 2, 2, 3))
+        ts = sorted(rnd(0.15, 0.4) + (0.72 - 0.28) * i / max(1, nt - 1) * rnd(0.85, 1.0) for i in range(nt)) if nt > 1 else [rnd(0.3, 0.68)]
+        via = [{"x": int(a), "y": int(b)} for a, b in (_bez(p0, p1, p2, t) for t in ts)]
         try:
             c.call("phone_drag", {"from": {"x": x1, "y": y1}, "to": {"x": x2, "y": y2},
                                   "via": via, "duration_ms": dur, "intent": intent, "settle_ms": settle})
@@ -124,6 +134,17 @@ def human_swipe(c, x1, y1, x2, y2, intent="滚动", settle=SWIPE_SETTLE):
     c.call("phone_swipe", {"from": {"x": x1, "y": y1}, "to": {"x": x2, "y": y2},
                            "duration_ms": dur, "intent": intent, "settle_ms": settle})
     time.sleep(rnd(0.2, 0.6))
+
+
+def browse_swipe_details(c):
+    """详情页里的拟人浏览动作：多数上滑翻看，偶尔回滑/短滑，距离时长随机（不固定同一条轨迹）。"""
+    kind = random.random()
+    if kind < 0.18:
+        human_swipe(c, rnd(560, 660), rnd(1120, 1320), rnd(540, 660), rnd(1680, 1880), "详情页回看滑动")
+    elif kind < 0.34:
+        human_swipe(c, rnd(560, 660), rnd(1780, 1920), rnd(540, 660), rnd(1400, 1540), "详情页轻滑")
+    else:
+        human_swipe(c, rnd(540, 680), rnd(1720, 1920), rnd(520, 680), rnd(1040, 1300), "详情页浏览滑动")
 
 
 def tapxy(c, x, y, intent, do_jitter=True):
@@ -660,6 +681,7 @@ def open_panel(c, t=None):
     if t is None:
         t = observe(c)
     other_streak = 0
+    top_swipes = 0
     for _ in range(16):
         if not in_taobao(t):
             other_streak += 1
@@ -773,6 +795,18 @@ def open_panel(c, t=None):
                 time.sleep(0.35)
                 t = observe(c)
             continue
+        # 首页 feed 被滚下去时「领淘金币」入口滚出屏幕、底部导航也可能认不出：先下拉几次回顶
+        if top_swipes < 2 and in_taobao(t) and not sheet_open(t):
+            top_swipes += 1
+            log("   open_panel: entry not visible -> scroll home to top (%d)" % top_swipes)
+            for _ in range(4):
+                human_swipe(c, 600, 800, 600, 2200, "回到首页顶部")
+                time.sleep(0.35)
+                t = observe(c)
+                if find_el(t, lambda e: e["label"].strip('"') in ("领淘金币", "赚更多金币", "首页")
+                           or (e["role"] == "tab" and "推荐" in e["label"])):
+                    break
+            continue
         back(c, "返回淘金币页")
         t = poll_observe(c, 0.6)
     return t
@@ -832,19 +866,28 @@ def list_counter(t):
     return None
 
 
-def handle_list(c, r):
-    target = (r["tot"] * 30) if r["tot"] else 60
-    log("   [list] target 已得>=%d" % target)
+def handle_list(c, r, ext=False):
+    per = 30
+    m = re.search(r'每\s*15\s*秒\s*(\d+)\s*金币', norm(r.get("title", "") + " " + r.get("sub", "")))
+    if m:
+        per = int(m.group(1))
+    target = (r["tot"] * per) if r["tot"] else per * 2
+    budget = 65 if ext else 45
+    rounds = 24 if ext else 16
+    log("   [list] target 已得>=%d%s" % (target, " (ext: 更长滑动)" if ext else ""))
     t0 = time.time()
-    for i in range(16):
-        human_swipe(c, 600, 2100, 600, 1200, "浏览购物清单")
+    for i in range(rounds):
+        human_swipe(c, 600, 2200, 600, 1000 if ext else 1200, "浏览购物清单")
         time.sleep(rnd(1.0, 1.6))
         t = observe(c, ocr=False)
         cnt = list_counter(t)
+        if cnt is None:
+            t = observe(c)   # 树里没有计数文本时补一次 OCR，读左上角「已得 N」
+            cnt = list_counter(t)
         log("     scroll %d -> 已得 %s (%.0fs)" % (i + 1, cnt, time.time() - t0))
         if cnt is not None and cnt >= target:
             break
-        if time.time() - t0 > 45:
+        if time.time() - t0 > budget:
             break
 
 
@@ -862,21 +905,64 @@ def is_grid(t):
     return len(feed_cards(t)) >= 2
 
 
-def handle_feed(c, t, r):
+def is_game_landing(t, r=None):
+    """小游戏落地页（如「合成订单」→ TMSActivity「火爆连连消」）：只停留浏览，不点游戏里的任何弹窗按钮。"""
+    if sheet_open(t):
+        return False
+    ocr = allocr(t)
+    if any(w in ocr for w in GAME_LANDING):
+        return True
+    return bool(r and "合成订单" in r.get("title", "") and "小游戏" in ocr)
+
+
+def pull_taobao_home(c, r=None):
+    """小游戏/深层页 BACK 关不掉：用 `am start -n com.taobao.taobao/com.taobao.tao.welcome.Welcome` 拉回淘宝主页；
+    am start 失败或仍停在小游戏页时回退 phone_launch。"""
+    ok = False
+    try:
+        pr = subprocess.run([ADB] + (["-s", DEVICE] if DEVICE else []) + ["shell", "am", "start", "-n", TAOBAO_HOME],
+                            capture_output=True, text=True, timeout=10)
+        out = ((pr.stdout or "") + " " + (pr.stderr or "")).strip().replace("\n", " ")
+        ok = pr.returncode == 0 and "Error" not in out and "Exception" not in out and "does not exist" not in out
+        log("   am start home: rc=%s ok=%s %s" % (pr.returncode, ok, out[:80]))
+    except Exception as e:
+        log("   am start home failed:", str(e)[:80])
+    time.sleep(0.8)
+    t = observe(c)
+    if not ok or is_game_landing(t, r):
+        log("   am start 未离开小游戏 -> phone_launch taobao")
+        c.call("phone_launch", {"app": "com.taobao.taobao"})
+        t = poll_until(c, in_taobao, 6.0)
+    return t
+
+
+def handle_feed(c, t, r, ext=False):
     need = max(need_from_screen(t, r, 10), (r.get("need") or 0) + 3)
+    # 商品详情停留：2026-12-24 实测「发现精选好物」页提示 10s/15s 但脚本 dwell 10s 不够（加载耗时算在内），
+    # 手动停 ~25–30s 才入账 -> dwell = max(15, need + 10)；ext 兜底再拉长。
+    dwell = max(15, need + 10) + rnd(0, 3.5)
+    if ext:
+        dwell = max(28, dwell + 8) + rnd(0, 3.5)
     cards = feed_cards(t)
     on_grid = "秒可领" in allocr(t) or len(cards) >= 2
     if on_grid and cards:
-        card = cards[0]
-        log("   [feed] grid cards=%d need=%ss tap @%d,%d" % (len(cards), need, card["x"], card["y"]))
-        time.sleep(rnd(1.3, 2.2))  # 随机等待页面渲染，避免过快点击被风控
+        # 不固定点第 1 张卡：在前几张里随机选；落点由 AdbCoin 在卡片文字 bbox 内随机，降低「同坐标连点」特征
+        card = random.choice(cards[:min(3, len(cards))])
+        log("   [feed] grid cards=%d pick=%d need=%ss dwell=%.1fs tap @%d,%d%s" % (
+            len(cards), cards.index(card), need, dwell, card["x"], card["y"], " (ext)" if ext else ""))
+        time.sleep(rnd(1.3, 2.6))  # 随机等待页面渲染，避免过快点击被风控
         if card.get("ref"):
             tap_ref(c, card["ref"], "进入商品详情浏览")
         else:
             tapxy(c, card["x"], card["y"], "进入商品详情浏览")
-        end = time.time() + need
+        end = time.time() + dwell
+        swiped, next_swipe = 0, time.time() + dwell * rnd(0.35, 0.5)
         while time.time() < end:
-            time.sleep(0.6)
+            if swiped < 2 and time.time() >= next_swipe:
+                browse_swipe_details(c)
+                swiped += 1
+                next_swipe = time.time() + dwell * rnd(0.3, 0.45)
+            time.sleep(rnd(0.45, 1.15))
             tt = observe(c)
             if is_captcha(tt):
                 log("   [feed] 商品详情出现验证码 -> 不自动解，退出")
@@ -887,14 +973,26 @@ def handle_feed(c, t, r):
         t = poll_observe(c, 0.5)
         # 回到网格页（任务面板未开）再返回任务面板
         if not sheet_open(t):
+            if ext:
+                log("   [feed/ext] 回网格页再滑动延长浏览")
+                human_swipe(c, 600, 2000, 600, 1100, "延长商品网格浏览")
+                time.sleep(rnd(1.2, 1.8))
+                t = observe(c)
+            if sheet_open(t):
+                return "feed"
             back(c, "返回淘金币任务面板")
             t = poll_observe(c, 0.5)
         return "feed"
     else:
-        log("   [feed] detail need=%ss" % need)
-        end = time.time() + need
+        log("   [feed] detail need=%ss dwell=%.1fs%s" % (need, dwell, " (ext)" if ext else ""))
+        end = time.time() + dwell
+        swiped, next_swipe = 0, time.time() + dwell * rnd(0.35, 0.5)
         while time.time() < end:
-            time.sleep(0.6)
+            if swiped < 2 and time.time() >= next_swipe:
+                browse_swipe_details(c)
+                swiped += 1
+                next_swipe = time.time() + dwell * rnd(0.3, 0.45)
+            time.sleep(rnd(0.45, 1.15))
             tt = observe(c)
             if is_captcha(tt):
                 log("   [feed] 详情页出现验证码 -> 不自动解，退出")
@@ -913,6 +1011,11 @@ def _is_product(e):
     return ("¥" in lab or "金币已抵" in lab or "官方立减" in lab or "热销爆款" in lab or "正品保证" in lab)
 
 
+def _pick_product(t):
+    ps = [e for e in parse(t) if _is_product(e)]
+    return random.choice(ps[:min(3, len(ps))]) if ps else None
+
+
 def handle_search(c, t, r):
     """搜一搜你心仪的宝贝：搜索发现页点热搜词 -> 结果页点商品 -> 停留~25s -> 回面板。"""
     # 等发现页就绪：轮询 hot(热搜词) 或 prod(商品) 出现，避免页面半加载时误判 noop
@@ -921,7 +1024,7 @@ def handle_search(c, t, r):
     while True:
         hot = find_el(t, lambda e: e["role"] == "button" and any(k in e["label"] for k in
                      ("近一个月", "点击近一周", "行业新趋", "行业口碑", "成交近一周")))
-        prod = find_el(t, _is_product)
+        prod = _pick_product(t)
         if (hot and not prod) or prod or time.time() >= end:
             break
         time.sleep(0.5)
@@ -937,7 +1040,7 @@ def handle_search(c, t, r):
         while time.time() < end:
             time.sleep(0.5)
             t = observe(c)
-            prod = find_el(t, _is_product)
+            prod = _pick_product(t)
             if prod:
                 break
     if not prod:
@@ -954,15 +1057,122 @@ def handle_search(c, t, r):
     else:
         dwell = rnd(25.3, 25.9)
     log("   [search] dwell %.1fs" % dwell)
-    time.sleep(dwell)
+    end = time.time() + dwell
+    swiped, next_swipe = 0, time.time() + dwell * rnd(0.4, 0.6)
+    while time.time() < end:
+        if swiped < 2 and time.time() >= next_swipe:
+            browse_swipe_details(c)
+            swiped += 1
+            next_swipe = time.time() + dwell * rnd(0.3, 0.4)
+        time.sleep(min(1.0, max(0.05, end - time.time())))
     for i in range(3):
         back(c, "返回任务面板")
-        time.sleep(0.45)
+        time.sleep(rnd(0.32, 0.75))
         t = observe(c)
         log("   [search] back %d sheet=%s" % (i + 1, sheet_open(t)))
         if sheet_open(t):
             break
     return "search"
+
+
+# ---------------- 语音搜索（2026-12-24 自动流程）----------------
+# 实测：VoiceEntryActivity → 点示例词（当时是「阿拉比卡咖啡豆」）→ SearchActivity 结果页 → 停 ~10s → BACK → +20，任务消失。
+# 不需要真的说话；示例词会轮换，故已知词优先，其次元素树短按钮/文本，再退到 OCR 短词。定位失败返回 voice-noop（不拉黑）。
+
+VOICE_HINTS = ("阿拉比卡咖啡豆", "咖啡豆")
+VOICE_SKIP = ("取消", "返回", "关闭", "完成", "搜索", "按住", "松开", "说完了", "语音", "去完成", "去逛逛",
+              "立即领", "允许", "跳过", "帮助", "反馈", "设置", "历史", "清空", "删除", "试试", "这样说",
+              "你可以", "比如", "例如", "换一换", "更多", "说点", "我想")
+
+
+def is_search_results(t):
+    """搜索结果页（点示例词/热词后）：商品卡出现，或「综合/销量/筛选/价格」等结果页标志。"""
+    if sheet_open(t):
+        return False
+    if find_el(t, _is_product):
+        return True
+    ocr = allocr(t)
+    return any(w in ocr for w in ("综合", "销量", "筛选", "价格")) and not any(w in ocr for w in ("按住说话", "语音输入"))
+
+
+def is_voice_page(t, r=None):
+    """语音搜索落地页：页面有语音页特征词，或任务标题是「语音搜索」且不在结果页/商品页。"""
+    if sheet_open(t):
+        return False
+    ocr = allocr(t) + " " + " ".join(btn_labels(t))
+    if any(w in ocr for w in ("按住说话", "松开说话", "松开 说话", "语音输入", "说出你想", "语音搜索")):
+        return True
+    return bool(r and "语音搜索" in r.get("title", "")
+                and not find_el(t, _is_product) and not is_search_results(t) and not is_grid(t))
+
+
+def _voice_word(t):
+    """找语音页的示例词：返回 (text, x, y, ref) 或 None。ref 非空优先按元素点。"""
+    texts = [(l["text"].strip(), l["x"], l["y"], None) for l in ocr_lines(t)]
+    texts += [(e["label"].strip('"'), e["x"], e["y"], e.get("ref")) for e in parse(t)
+              if e["role"] in ("button", "text") and e.get("ref")]
+    for w in VOICE_HINTS:
+        for txt, x, y, ref in texts:
+            if w in txt and 300 < y < 2400 and not any(s in txt for s in VOICE_SKIP):
+                return txt, x, y, ref
+
+    def good(txt):
+        n = norm(txt)
+        if not (2 <= len(n) <= 10) or re.search(r'\d|[a-zA-Z]{3,}|[？?。！!，,、：:]', n):
+            return False
+        if any(s in n for s in VOICE_SKIP) or any(w in n for w in CARD_BROWSE + tuple(FORBIDDEN_TITLE)):
+            return False
+        return True
+
+    cand = [(txt, x, y, ref) for txt, x, y, ref in texts if 500 < y < 2350 and 60 < x < 900 and good(txt)]
+    if not cand:
+        return None
+    # 优先元素的 y 靠上者；同 y 时元素树(ref)优先
+    cand.sort(key=lambda c: (c[2], 0 if c[3] else 1, c[1]))
+    return cand[0]
+
+
+def handle_voice(c, t, r):
+    """语音搜索得金币：进入语音页 -> 点第一个示例词 -> 结果页停 ~10s -> BACK（不需要真的说话）。"""
+    word = None
+    end = time.time() + 6
+    while time.time() < end:
+        word = _voice_word(t)
+        if word or (not in_taobao(t)):
+            break
+        time.sleep(0.5)
+        t = observe(c)
+    if not word:
+        log("   [voice] 未找到示例词（页面改版/OCR 不可靠）-> 跳过，不拉黑")
+        return "voice-noop"
+    txt, x, y, ref = word
+    log("   [voice] 点示例词:", txt[:16])
+    if ref:
+        tap_ref(c, ref, "点击语音搜索示例词")
+    else:
+        tapxy(c, x, y, "点击语音搜索示例词")
+    # 等结果页（SearchActivity）出现
+    end = time.time() + 8
+    t = observe(c)
+    while time.time() < end and not is_search_results(t):
+        time.sleep(0.5)
+        t = observe(c)
+    if not is_search_results(t):
+        log("   [voice] 点示例词后未进入结果页 -> 返回，不拉黑")
+        back(c, "返回淘金币任务面板")
+        poll_observe(c, 0.5)
+        return "voice-noop"
+    dwell = rnd(10.3, 11.2)
+    log("   [voice] 结果页 dwell %.1fs" % dwell)
+    time.sleep(dwell)
+    for i in range(3):
+        back(c, "返回任务面板")
+        time.sleep(rnd(0.32, 0.75))
+        t = observe(c)
+        log("   [voice] back %d sheet=%s" % (i + 1, sheet_open(t)))
+        if sheet_open(t):
+            break
+    return "voice"
 
 
 def is_captcha(t):
@@ -994,10 +1204,10 @@ def is_login_page(t):
 
 def is_delayed_credit(r, note):
     """该任务的到账可能延迟数秒（商品网格/清单/搜索/拍立淘等），下 0 增量判定时值得多等。"""
-    if note in ("feed", "list", "search", "landing", "landing-timeout"):
+    if note in ("feed", "list", "search", "voice", "game", "landing", "landing-timeout"):
         return True
     t = r.get("title", "") + r.get("sub", "")
-    return any(w in t for w in ("好物", "精选", "看看", "特价", "搜一搜", "拍立淘", "逛清单", "购物单"))
+    return any(w in t for w in ("好物", "精选", "看看", "特价", "搜一搜", "拍立淘", "逛清单", "购物单", "语音", "合成订单"))
 
 
 def is_skip_manual(r, manual, games):
@@ -1017,7 +1227,7 @@ def is_done_page(t):
     return any(k in ocr for k in DONE_TXT)
 
 
-def wait_landing(c, t, r):
+def wait_landing(c, t, r, ext=False):
     """On the landing page after tapping a task. Acts on intermediate buttons and polls for completion."""
     t0 = time.time()
     need = need_from_screen(t, r, 8)
@@ -1053,6 +1263,13 @@ def wait_landing(c, t, r):
         if is_login_page(t):
             log("   !! 检测到登录页 -> 停止本批，需用户手动重登")
             return t, "login-lost"
+        if is_game_landing(t, r):
+            # 小游戏落地页（合成订单→火爆连连消）：只需停留浏览约 5s 即完成；不点游戏里的任何弹窗/按钮，
+            # BACK 关不掉，用 am start 拉回淘宝主页。
+            log("   [game] 小游戏落地页 -> 停留 %.0fs 浏览（不点任何弹窗/按钮），随后 am start 回淘宝主页" % GAME_DWELL)
+            sleep_until(time.time() + GAME_DWELL)
+            t = pull_taobao_home(c, r)
+            return t, "game"
         if is_done_page(t):
             return t, "completed"
         if is_captcha(t):
@@ -1061,11 +1278,15 @@ def wait_landing(c, t, r):
             t = poll_observe(c, 0.5)
             return t, "captcha"
         ocr = allocr(t)
-        if "每浏览15秒得" in ocr or "淘宝购物单" in ocr or "淘宝购物清单" in ocr:
-            handle_list(c, r)
+        # 购物清单落地页：2026-12-24 实测 OCR 常把「淘宝购物清单」读残，放宽为包含「购物清单」/「浏览15秒得」
+        if any(k in ocr for k in ("每浏览15秒得", "淘宝购物单", "淘宝购物清单", "购物清单", "浏览15秒得")):
+            handle_list(c, r, ext=ext)
             return observe(c), "list"
+        if is_voice_page(t, r):
+            note = handle_voice(c, t, r)
+            return observe(c), note
         if "秒可领" in ocr or "加入购物车" in ocr or "立即购买" in ocr or is_grid(t):
-            note = handle_feed(c, t, r)
+            note = handle_feed(c, t, r, ext=ext)
             return observe(c), note
         # 搜索页（搜一搜你心仪的宝贝）：搜索发现点热搜词 -> 点商品 -> 停~25s
         if "搜索宝贝" in ocr or "历史搜索" in ocr or find_el(t, lambda e: "搜索发现" in e["label"]):
@@ -1114,18 +1335,69 @@ def refresh_row(c, r):
     return None
 
 
-def read_balance(c, t):
+def _digits_join(s):
+    """去掉数字之间的空格/逗号（OCR 常把余额读成「17 845」「17,845」）。"""
+    return re.sub(r'(?<=\d)[\s,，]+(?=\d)', '', s)
+
+
+def balance_relaxed(t):
+    """余额兜底解析（ocr_rows.balance 读不到时）：
+    1) 带「宝币/淘宝币」锚点的 OCR 行，容忍数字间空格/逗号与「。」等噪声；
+    2) 顶部栏裸数字：「今日速赚」紧凑卡布局把余额放在左上角金币图标旁（x≈200–300, y≈200），
+       不再有「宝币」字样，旧正则的 x 400–600 / 纯 text 约束都会漏掉 -> 此处按顶栏区域放宽读取。
+    """
+    for l in ocr_lines(t):
+        s = _digits_join(l["text"])
+        m = re.search(r'(?:宝币|淘宝币)[^\d]{0,8}(\d{4,7})', s)
+        if m:
+            return int(m.group(1))
+    cands = []
+    for e in parse(t):
+        lab = e["label"].strip('"')
+        if e["role"] == "text" and re.fullmatch(r'\d{4,7}', lab) and 110 <= e["y"] <= 330 and 100 <= e["x"] <= 700:
+            cands.append((e["y"], e["x"], int(lab)))
+    for l in ocr_lines(t):
+        if not (110 <= l["y"] <= 330) or l["x"] > 700:
+            continue
+        raw = l["text"]
+        if re.search(r'元|秒|%|[:：]|¥|红包|任务', raw) or re.search(r'[（(]\s*\d+\s*/\s*\d+', raw):
+            continue
+        if "金币" in raw and ("今日速赚" in raw or "赚" in raw):
+            continue   # 「今日速赚N 淘金币」标题；但余额若被 OCR 并成「淘金币 17845」仍可读
+        s = _digits_join(raw).strip()
+        m = re.match(r'^[^\d]{0,4}(\d{4,7})(?!\d)', s)
+        if m:
+            cands.append((l["y"], l["x"], int(m.group(1))))
+    if cands:
+        cands.sort(key=lambda v: (v[0], v[1]))
+        return cands[0][2]
+    return None
+
+
+def _bal(t):
+    """单次观察的余额：先走 ocr_rows.balance，读不到再用放宽解析。"""
     b = balance(t)
-    if b is not None:
-        return b
-    t2 = observe(c)
-    return balance(t2)
+    return b if b is not None else balance_relaxed(t)
+
+
+def read_balance(c, t, tries=3):
+    """读面板余额：等面板稳定/多次重试（紧凑布局顶部左上角裸数字、数字间空格逗号均可读）。"""
+    for i in range(tries):
+        b = _bal(t)
+        if b is not None:
+            return b
+        if i + 1 < tries:
+            time.sleep(rnd(0.35, 0.6))
+            t = observe(c)
+    return None
 
 
 def do_task(c, r, b0):
     t_start = time.time()
-    log("== %s | %s | %s @%d,%d ref=%s | cur %d/%d need %s rw %d | bal %s" % (
-        r["title"], r["sub"], r["act"], r["x"], r["y"], r.get("ref"), r["cur"], r["tot"], r.get("need"), reward_of(r), b0))
+    ext = bool(r.get("ext"))
+    log("== %s | %s | %s @%d,%d ref=%s | cur %d/%d need %s rw %d | bal %s%s" % (
+        r["title"], r["sub"], r["act"], r["x"], r["y"], r.get("ref"), r["cur"], r["tot"], r.get("need"), reward_of(r), b0,
+        " | EXT" if ext else ""))
     if r.get("ref"):
         tap_ref(c, r["ref"], "做任务：" + r["title"])
     elif r.get("x") and r.get("y"):
@@ -1161,7 +1433,7 @@ def do_task(c, r, b0):
     t = allow_dialogs(c, t)
     # 零成本短路：点击后若在面板内即时到账（签到/88VIP/领红包等），余额已增 -> 跳过落地等待
     if b0 is not None:
-        bt = balance(t)
+        bt = _bal(t)
         if bt is not None and bt - b0 > 0:
             if not sheet_open(t):
                 back(c, "返回淘金币任务面板"); t = poll_observe(c, 0.4)
@@ -1200,8 +1472,11 @@ def do_task(c, r, b0):
             back(c, "返回淘金币任务面板")
             t = poll_observe(c, 0.5)
     else:
-        t, note = wait_landing(c, t, r)
-        if not sheet_open(t):
+        t, note = wait_landing(c, t, r, ext=ext)
+        if note == "game":
+            # 小游戏页 BACK 关不掉，wait_landing 已用 am start 拉回淘宝主页 -> 直接重开任务面板
+            t = open_panel(c, t)
+        elif not sheet_open(t):
             back(c, "返回淘金币任务面板")
             t = poll_observe(c, 0.5)
             if not sheet_open(t):
@@ -1217,8 +1492,8 @@ def do_task(c, r, b0):
         end = time.time() + grace
         while time.time() < end:
             time.sleep(0.3)
-            t2 = observe(c, ocr=False)
-            b2 = balance(t2)
+            t2 = observe(c)          # 需带 OCR：紧凑卡布局余额在 OCR 顶栏里
+            b2 = _bal(t2)
             if b2 is not None and b2 != b0:
                 b1, delta, t = b2, b2 - b0, t2
                 break
@@ -1228,18 +1503,14 @@ def do_task(c, r, b0):
 
 # ---------------- main loop ----------------
 
-def _conn_args():
-    args = {"task": TASK, "apps": APPS}
-    if DEVICE:
-        args["device"] = DEVICE
-    return args
-
-
 def connect(c):
     """Connect with the fixed TASK name. Other scripts must use the same TASK to share the lease."""
     r = ""
+    conn = {"task": TASK, "apps": APPS}
+    if DEVICE:
+        conn["device"] = DEVICE
     for attempt in range(24):
-        r = c.call("phone_connect", _conn_args())
+        r = c.call("phone_connect", conn)
         first = r.splitlines()[0] if r else ""
         if "lease_held" in first:
             log("lease_held (other session holds it), wait 4s:", first[:110])
@@ -1249,7 +1520,7 @@ def connect(c):
             log("phone in person's control -> handoff")
             h = c.call("phone_handoff", {"reason": "请在 Pinky 里把手机控制权交还给 Agent，以便继续淘金币任务"})
             log("handoff:", h.splitlines()[0][:100])
-            r = c.call("phone_connect", _conn_args())
+            r = c.call("phone_connect", conn)
             first = r.splitlines()[0] if r else ""
         log("connect:", first[:100])
         return r
@@ -1309,6 +1580,8 @@ def main():
     connect(c)
     t_end = time.time() + minutes * 60
     attempts = {}   # key -> [total, zero_streak]
+    extended = {}   # key -> 已用“更长停留/滑动”扩展重试次数（列表/网格连续 0 增量时不直接拉黑）
+    unknown_count = 0   # 余额读不到、未能确认是否到账的任务数
     nudged = set()   # 已经因深扫优先级滚过去找过的任务 key（避免反复滚）
     blacklist = set() if reset_bl else load_blacklist()
     if blacklist:
@@ -1318,7 +1591,7 @@ def main():
     gain_total = 0
     t0 = time.time()
     t = open_panel(c)
-    log("panel open=%s collapsed=%s bal=%s rows=%d" % (sheet_open(t), collapsed(t), balance(t), len(read_rows(t))))
+    log("panel open=%s collapsed=%s bal=%s rows=%d" % (sheet_open(t), collapsed(t), read_balance(c, t), len(read_rows(t))))
     # 深扫枚举：长列表(首屏≥6行)或 --deep-scan 时执行，枚举折叠线以下的任务并打印完整清单
     inv = {}
     if not no_deep_scan and (deep_scan_req or len(read_rows(t)) >= 6):
@@ -1368,7 +1641,7 @@ def main():
                       "CAUTIOUS" if (any(w in r["title"] for w in CAUTIOUS) and not allow_cautious) else "TODO"
                 log("  %-8s %-34s | %-26s | %-5s @%d,%d ref=%s | cur %d/%d need %s rw %d | score %.2f" % (
                     tag, r["title"], r["sub"][:26], r["act"], r["x"], r["y"], r.get("ref"), r["cur"], r["tot"], r.get("need"), reward_of(r), reward_of(r) / estimate_secs(r)))
-            log("dry rows=%d bal=%s src=%s" % (len(rows), balance(t), rows[0]["src"] if rows else "-"))
+            log("dry rows=%d bal=%s src=%s" % (len(rows), _bal(t), rows[0]["src"] if rows else "-"))
             break
         cands = []
         for r in rows:
@@ -1423,15 +1696,16 @@ def main():
                          and not (not allow_cautious and any(w in r["title"] for w in CAUTIOUS))
                          and (not only or only in r["title"])]
                 if not still:
-                    log("--- no actionable tasks left (bal %s)" % balance(t))
+                    log("--- no actionable tasks left (bal %s)" % _bal(t))
                     break
             continue
-        cands.sort(key=lambda r: (-(reward_of(r) / estimate_secs(r)) * rnd(0.85, 1.15), r["y"]))
+        cands.sort(key=lambda r: (-(reward_of(r) / estimate_secs(r)) * rnd(0.75, 1.25), r["y"]))
         r = cands[0]
         key = key_of(r)
         st = attempts.setdefault(key, [0, 0])
         st[0] += 1
-        b0 = balance(t)
+        b0 = read_balance(c, t)
+        r["ext"] = r.get("ext") or (extended.get(key, 0) > 0)
         t, delta, note = do_task(c, r, b0)
         n += 1
         if note == "login-lost":
@@ -1439,16 +1713,17 @@ def main():
             set_cooldown(CAPTCHA_COOLDOWN_SEC, "login-lost")
             break
         if delta is None:
-            log("   balance unknown; not counted")
+            unknown_count += 1
+            log("   balance unknown; not counted（余额读不到，本次到账未确认）")
         elif delta > 0:
             done_count += 1
             gain_total += delta
             st[1] = 0
             captcha_streak = 0   # 成功到账即打断“连续命中滑块”
         else:
-            if note == "search-noop":
-                # 页面半加载导致的瞬时 noop：不计黑名单，下次重试
-                log("   search-noop(瞬时页面未就绪) -> 不拉黑，重试")
+            if note in ("search-noop", "voice-noop"):
+                # 页面半加载/语音页未就绪导致的瞬时 noop：不计黑名单，下次重试
+                log("   %s(瞬时页面未就绪/示例词未定位) -> 不拉黑，重试" % note)
             elif note == "captcha":
                 # 验证码是风控信号，不是任务本身坏；累计到阈值就停批 + 写冷却（跨进程生效）
                 captcha_streak += 1
@@ -1462,10 +1737,20 @@ def main():
                 st[1] += 1
                 # 需登录的其他 App 一次 0 增量即拉黑；其余 2 次
                 hard = note in ("other-app",)
+                landed_list_grid = note in ("list", "feed")
                 if st[1] >= (1 if hard else 2):
-                    blacklist.add(key)
-                    save_blacklist(blacklist)
-                    log("   blacklist %s (zero delta x%d%s)" % (key, st[1], ", hard" if hard else ""))
+                    if landed_list_grid and extended.get(key, 0) < EXT_MAX:
+                        # 列表/网格落地连续 2 次 0 增量：不直接拉黑，标记走“滑动/更长停留”扩展策略再试
+                        extended[key] = extended.get(key, 0) + 1
+                        st[1] = 0
+                        st[0] = max(0, st[0] - 1)   # 归还本次尝试计数，允许扩展重试
+                        log("   zero delta x2 (%s landing) -> 不拉黑，下轮改用滑动/更长停留策略 (ext %d/%d)" % (
+                            note, extended[key], EXT_MAX))
+                    else:
+                        blacklist.add(key)
+                        save_blacklist(blacklist)
+                        log("   blacklist %s (zero delta x%d%s%s)" % (
+                            key, st[1], ", hard" if hard else "", ", ext exhausted" if landed_list_grid else ""))
         log("   [%d] total +%d coins, %d tasks, %.1fs elapsed, %.1fs/task" % (n, gain_total, done_count, time.time() - t0, (time.time() - t0) / max(1, n)))
         if logfile:
             try:
@@ -1474,10 +1759,22 @@ def main():
                                             reward=reward_of(r), need=r.get("need"), b0=b0, delta=delta, note=key), ensure_ascii=False) + "\n")
             except Exception:
                 pass
-        # 任务间节奏 + 随机化（按 --risk 档位），降低被风控踢下线概率
-        time.sleep(max(0.0, rnd(pace_lo, pace_hi)))
+        # 任务间节奏 + 随机化（按 --risk 档位）+ 偶尔“走神”多停几秒
+        pause = rnd(pace_lo, pace_hi)
+        if random.random() < 0.12:
+            pause += rnd(2.0, 5.5)
+        time.sleep(max(0.0, pause))
     t = observe(c)
-    log("--- FINAL bal=%s | tasks credited=%d | coins +%d | %.1fs | %.1fs/task" % (balance(t), done_count, gain_total, time.time() - t0, (time.time() - t0) / max(1, n)))
+    bfin = read_balance(c, t)
+    if bfin is None:
+        log("--- FINAL bal=UNKNOWN(余额未知) | tasks credited=%d | coins +%d (仅计已确认到账；另有 %d 个任务余额读不到、未计入，实际到账可能更多) | %.1fs | %.1fs/task" % (
+            done_count, gain_total, unknown_count, time.time() - t0, (time.time() - t0) / max(1, n)))
+    elif unknown_count:
+        log("--- FINAL bal=%s | tasks credited=%d | coins +%d (另有 %d 个任务余额读不到、未计入) | %.1fs | %.1fs/task" % (
+            bfin, done_count, gain_total, unknown_count, time.time() - t0, (time.time() - t0) / max(1, n)))
+    else:
+        log("--- FINAL bal=%s | tasks credited=%d | coins +%d | %.1fs | %.1fs/task" % (
+            bfin, done_count, gain_total, time.time() - t0, (time.time() - t0) / max(1, n)))
     try:
         c.call("phone_release", {"outcome": "done", "summary": "淘金币任务优化批跑：+%d 金币，%d 个任务到账" % (gain_total, done_count)})
     except Exception:
