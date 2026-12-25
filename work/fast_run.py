@@ -1012,24 +1012,35 @@ def _is_product(e):
 
 
 def _pick_product(t):
+    """结果页商品：在可见商品卡里随机选（池子放宽到前 6 个，不再固定前 3）。"""
     ps = [e for e in parse(t) if _is_product(e)]
-    return random.choice(ps[:min(3, len(ps))]) if ps else None
+    pool = ps[:min(6, len(ps))]
+    return random.choice(pool) if pool else None
+
+
+HOT_WORDS = ("近一个月", "点击近一周", "行业新趋", "行业口碑", "成交近一周")
+
+
+def _hot_words(t):
+    """搜索发现页可见热搜词按钮列表（不止第一个，随机挑一个点）。"""
+    return [e for e in parse(t) if e["role"] == "button" and any(k in e["label"] for k in HOT_WORDS)]
 
 
 def handle_search(c, t, r):
     """搜一搜你心仪的宝贝：搜索发现页点热搜词 -> 结果页点商品 -> 停留~25s -> 回面板。"""
     # 等发现页就绪：轮询 hot(热搜词) 或 prod(商品) 出现，避免页面半加载时误判 noop
-    hot = prod = None
+    hots = []
+    prod = None
     end = time.time() + 8
     while True:
-        hot = find_el(t, lambda e: e["role"] == "button" and any(k in e["label"] for k in
-                     ("近一个月", "点击近一周", "行业新趋", "行业口碑", "成交近一周")))
+        hots = _hot_words(t)
         prod = _pick_product(t)
-        if (hot and not prod) or prod or time.time() >= end:
+        if (hots and not prod) or prod or time.time() >= end:
             break
         time.sleep(0.5)
         t = observe(c)
-    if hot and not prod:
+    if hots and not prod:
+        hot = random.choice(hots[:min(6, len(hots))])
         log("   [search] 点搜索发现热搜词:", hot["label"].strip('"')[:18])
         if hot.get("ref"):
             tap_ref(c, hot["ref"], "点击搜索发现热搜词")
@@ -1614,6 +1625,8 @@ def main():
                     tag, r["title"], r["act"], reward_of(r), estimate_secs(r),
                     reward_of(r) / estimate_secs(r), r["cur"], r["tot"]))
     n = 0
+    long_rest_at = random.randint(max(2, maxn // 3), max(2, (2 * maxn) // 3)) if maxn >= 3 else None
+    long_rest_done = False
     while n < maxn and time.time() < t_end:
         if not sheet_open(t):
             t = open_panel(c, t)
@@ -1764,6 +1777,13 @@ def main():
         if random.random() < 0.12:
             pause += rnd(2.0, 5.5)
         time.sleep(max(0.0, pause))
+        # 批内中段一次长停顿（放下手机 30–90s，模拟临时走开）；离本批结束太近则不打断
+        if (long_rest_at and not long_rest_done and n >= long_rest_at and n < maxn
+                and t_end - time.time() > 120):
+            rest = rnd(30.0, 90.0)
+            log("   -- 中途放下手机 %.0fs（批内休整）" % rest)
+            time.sleep(rest)
+            long_rest_done = True
     t = observe(c)
     bfin = read_balance(c, t)
     if bfin is None:
